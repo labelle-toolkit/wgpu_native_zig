@@ -45,7 +45,9 @@ const WGPUBuildContext = struct {
     is_mac: bool,
     wgpu_dep: *std.Build.Dependency,
     libwgpu_path: ?std.Build.LazyPath,
-    install_lib_dir: []const u8,
+    /// Absolute directory holding the wgpu-native shared library, put on PATH
+    /// for run steps on Windows when linking dynamically (null elsewhere).
+    dll_dir: ?[]const u8,
     wgpu_mod: *std.Build.Module,
     wgpu_c_mod: *std.Build.Module,
 
@@ -67,7 +69,7 @@ const WGPUBuildContext = struct {
         const arch_str = @tagName(target_res.cpu.arch);
 
         const mode_str = switch (optimize) {
-            .Debug => "debug",
+            .debug => "debug",
             else => "release",
         };
         const abi_str = switch (target_res.os.tag) {
@@ -104,7 +106,9 @@ const WGPUBuildContext = struct {
             .link_libcpp = true,
         });
 
-        const wgpu_dep = b.lazyDependency(target_name, .{}) orelse return null;
+        const wgpu_dep = b.dependencyLazy(target_name, .{}) catch |err| switch (err) {
+            error.LazyDependencyNeeded => return null,
+        };
 
         const translate_step = b.addTranslateC(.{
             // wgpu.h imports webgpu.h, so we get the contents of both files, as well as a bunch of libc garbage.
@@ -203,7 +207,7 @@ const WGPUBuildContext = struct {
             .is_mac = is_mac,
             .wgpu_dep = wgpu_dep,
             .libwgpu_path = libwgpu_path,
-            .install_lib_dir = b.getInstallPath(.lib, ""),
+            .dll_dir = if (is_windows and link_mode == .dynamic) windowsDllDir(b, wgpu_dep) else null,
             .wgpu_mod = wgpu_mod,
             .wgpu_c_mod = wgpu_c_mod,
         };
@@ -215,7 +219,23 @@ fn dynamic_link(context: *const WGPUBuildContext, c: *std.Build.Step.Compile, cm
         c.root_module.addLibraryPath(context.wgpu_dep.path("lib"));
         c.root_module.linkSystemLibrary("wgpu_native", .{});
     }
-    cmd.addPathDir(context.install_lib_dir);
+    // Windows finds the DLL through PATH (Zig 0.17 removed `Run.addPathDir`).
+    // Other targets load the shared library through the library path above.
+    if (context.dll_dir) |dir| {
+        const b = cmd.step.owner;
+        const old_path = b.graph.environ_map.get("PATH") orelse "";
+        cmd.setEnvironmentVariable("PATH", b.fmt("{s};{s}", .{ dir, old_path }));
+    }
+}
+
+/// The absolute path of the dependency's `lib` directory. Reads the environment
+/// and the filesystem at configure time, so it poisons the configure cache.
+fn windowsDllDir(b: *std.Build, wgpu_dep: *std.Build.Dependency) []const u8 {
+    b.graph.poisonCache();
+    const rel = wgpu_dep.builder.root.joinString(b.allocator, "lib") catch @panic("OOM");
+    if (std.fs.path.isAbsolute(rel)) return rel;
+    const cwd = std.process.currentPathAlloc(b.graph.io, b.allocator) catch @panic("cannot read the current directory");
+    return std.fs.path.join(b.allocator, &.{ cwd, rel }) catch @panic("OOM");
 }
 
 fn handle_rt(context: *const WGPUBuildContext, exe: *std.Build.Step.Compile) void {
